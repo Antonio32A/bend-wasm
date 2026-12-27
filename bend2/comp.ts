@@ -1449,8 +1449,10 @@ function node_fields(sc: Scope, t: string, r: string | null, k: Name,
   }
   file_push(sc, `u64 ${sp} = ${taken ? `ctr_take(e, ${t}, ${n}, ${fb})`
     : r === null ? `term_loc(${t})` : `term_peek(e.mem, ${t})`};`);
-  const ws = emit_hold(sc, node.ks.map((_, j) =>
-    taken ? `${fb}[${j}]` : `e.mem[${sp} + ${j}]`), "f", node.ks);
+  const lent = r !== null && fact("ctr", k);
+  const ws = emit_hold(sc, node.ks.map((kd, j) => taken ? `${fb}[${j}]`
+    : lent && kd === "box" ? `slot_load(&e.mem[${sp} + ${j}])`
+    : `e.mem[${sp} + ${j}]`), "f", node.ks);
   const spare = { words: n, name: sp, taken };
   if (r === null && tail) {
     sc.spares.push(spare);
@@ -3619,6 +3621,17 @@ INLINE bool a32_swp(DEV u32* p, u32* e, u32 v) {
 #define w64_load(p) atomic_load_explicit((_Atomic u64*)(p), RLX)
 #endif
 
+// A device has no 64-bit compare-and-swap, so a GPU build's constructors wrap
+// their fields up front, on its host too: the two share one heap. Elsewhere
+// span_open wraps a field when a shared node is first opened.
+#if DEVICE || BEND_METAL || BEND_CUDA
+#define RFC_LAZY 0
+#define slot_load(p) (*(p))
+#else
+#define RFC_LAZY 1
+#define slot_load(p) atomic_load_explicit((_Atomic u64*)(p), ACQ)
+#endif
+
 #define a32_store(p, v)     atomic_store_explicit(A32(p), v, RLX)
 ${a32_ops((k) => `a32_${k}(p, v) atomic_fetch_${k}_explicit(A32(p), v, RLX)`)}
 #define a32_sub_rel(p, v)   (FENCE(), atomic_fetch_sub_explicit(A32(p), v, REL))
@@ -4053,7 +4066,7 @@ OUTLINE Term rfc_wrap(Env e, Term t, u32 cnt) {
 }
 
 INLINE Term rfc_seal(Env e, Term t) {
-  if (term_tag(t) != TAG_CTR || term_rfc(t)) {
+  if (RFC_LAZY || term_tag(t) != TAG_CTR || term_rfc(t)) {
     return t;
   }
   return rfc_wrap(e, t, 1);
@@ -4080,8 +4093,8 @@ INLINE Term term_keep(Env e, Term t, u32 k) {
 // A redirect cell holds its target's loc over a 24-bit count, which only
 // atomic adds on the low word change: the loc bits never do. The host reads
 // the cell in one relaxed 64-bit load; the device's plain load may tear into
-// two halves, both holding the same loc. A shared node's fields never change
-// either, so ctr_take copies them before it acquires.
+// two halves, both holding the same loc. A shared node's field changes at most
+// once, from a term to its wrapper (span_open); both name the same live node.
 INLINE u64 term_peek(DEV u64* H, Term t) {
   if (term_rfc(t)) {
     return w64_load(&H[term_loc(t)]) >> 24;
@@ -4096,7 +4109,7 @@ INLINE u64 map_bit(Env e, Term key, u64 pos) {
     if (i == 0) {
       return off == 0 || ((u32)e.mem[at] >> (32 - off) & 1);
     }
-    key = e.mem[at + 1];
+    key = slot_load(&e.mem[at + 1]);
   }
   return 0;
 }
@@ -4211,6 +4224,63 @@ INLINE void term_sink(Env e, Term t) {
   }
 }
 
+#define COPY(D, S, N) for (u64 i_ = 0, n_ = (N); i_ != n_; i_ += 1) (D)[i_] = (S)[i_]
+
+#if RFC_LAZY
+
+// The last owner takes the fields: its acquire sees every wrapper stored by
+// owners that have left. Others hold a count on the node, so it outlives the
+// exchange; a slot goes from raw to wrapped once and owns one count of its
+// wrapper, which keeps the winner's wrapper alive for a loser to bump.
+FAR u64 span_open(Env e, Term t, u32 n, Term* out) {
+  u64  r    = term_loc(t);
+  u64  cell = w64_load(&e.mem[r]);
+  u64  src  = cell >> 24;
+  u32* c    = a32_at(e.mem, r);
+  if ((cell & RFC_CNT) == 1) {
+    a32_acq(c);
+    heap_free(e, 0, r);
+    COPY(out, e.mem + src, n);
+    return src;
+  }
+  for (u32 j = 0; j < n; j += 1) {
+    _Atomic u64* slot = (_Atomic u64*)&e.mem[src + j];
+    Term f = slot_load(slot);
+    if (!term_rfc(f) && !term_triv(f)) {
+      if (term_tag(f) != TAG_CTR) {
+        err_post(e.mem, ERR_RFCS);
+      }
+      Term g = rfc_wrap(e, f, 2);
+      if (atomic_compare_exchange_strong_explicit(slot, &f, g, REL, ACQ)) {
+        out[j] = g;
+        continue;
+      }
+      heap_free(e, 0, term_loc(g));
+    }
+    if (term_rfc(f)) {
+      rfc_bump(e, term_loc(f), 1);
+    }
+    out[j] = f;
+  }
+  if ((a32_sub_rel(c, 1) & RFC_CNT) == 1) {
+    a32_acq(c);
+    heap_free(e, 0, r);
+    term_drop(e, (t & ~(RFC_BIT | LOC_MASK)) | src);
+  }
+  return 0;
+}
+
+INLINE u64 ctr_take(Env e, Term t, u32 n, Term* out) {
+  if (term_rfc(t)) {
+    return span_open(e, t, n, out);
+  }
+  u64 src = term_loc(t);
+  COPY(out, e.mem + src, n);
+  return src;
+}
+
+#else
+
 // Inlined, M1 Metal runs wrong (#1954).
 FAR u64 span_fade(Env e, Term t, u64 src, u32 n) {
   DEV u32* c = a32_at(e.mem, term_loc(t));
@@ -4231,13 +4301,13 @@ FAR u64 span_fade(Env e, Term t, u64 src, u32 n) {
   return 0;
 }
 
-#define COPY(D, S, N) for (u64 i_ = 0, n_ = (N); i_ != n_; i_ += 1) (D)[i_] = (S)[i_]
-
 INLINE u64 ctr_take(Env e, Term t, u32 n, THR Term* out) {
   u64 src = term_peek(e.mem, t);
   COPY(out, e.mem + src, n);
   return term_rfc(t) ? span_fade(e, t, src, n) : src;
 }
+
+#endif
 
 INLINE Term term_word(Env e, Term w) {
   u32 x = 0;
@@ -4245,7 +4315,7 @@ INLINE Term term_word(Env e, Term w) {
   for (u32 i = 0; i < 32 && term_aux(t) == CID(WCon); i += 1) {
     u64 l = term_peek(e.mem, t);
     x |= (u32)(e.mem[l] & 1) << i;
-    t = e.mem[l + 1];
+    t = slot_load(&e.mem[l + 1]);
   }
   term_sink(e, w);
   return x;
