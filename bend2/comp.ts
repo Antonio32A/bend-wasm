@@ -4958,6 +4958,9 @@ static u32 row_grow(Env e, DEV Term* stk, u32 base, u32 stride, u32 want,
 
 #define W32 (sizeof(void*) == 4)
 
+#define SOLO_STACK (24ull << 20)
+#define SOLO_ARENA (17ull << 20)
+
 #ifdef __EMSCRIPTEN__
 static void* pool_try(void* at, u64 bytes) {
   char* brk = sbrk(0);
@@ -4985,10 +4988,14 @@ static void* pool_mmap(u64 bytes) {
   return p;
 }
 
-#ifdef __EMSCRIPTEN__
+#if SOLO
+static Term* pool_stack(void) {
+  return stk_end - SOLO_STACK / sizeof(Term);
+}
+#elif defined(__EMSCRIPTEN__)
 // The threads split 512 MiB of stacks, beside the corpus in the 2 GiB memory.
 static Term* pool_stack(void) {
-  u64   len = SOLO ? 24ull << 20 : (512ull << 20) / pool_size;
+  u64   len = (512ull << 20) / pool_size;
   len       = len < 16ull << 20 ? 16ull << 20 : len > 64ull << 20 ? 64ull << 20
     : len;
   Term* p   = pool_mmap(len);
@@ -5533,9 +5540,52 @@ static void cube_run(u64* H, bool gpu) {
 // ======
 
 // The cores map 8 GiB at a high base and double it in place; the banks move
-// up past the pages. The GPU maps its whole span once.
+// up past the pages. The GPU maps its whole span once. One WebAssembly thread
+// starts at 32 MiB or less and doubles up to BEND_CORPUS_MB, as a browser
+// counts all of a memory against its process: the corpus ends the memory, after
+// the stack and an arena that malloc has to keep to, as a file read takes 16 MiB.
+
+#ifndef BEND_CORPUS_MB
+#define BEND_CORPUS_MB (1ull << (W32 ? 10 : 13))
+#endif
 
 static u64 corpus_size;
+
+#if SOLO
+
+#define CORPUS_MAX ((u64)BEND_CORPUS_MB << 20)
+#define corpus_huge(p, n) ((void)0)
+
+static bool corpus_at(void* at, u64 size) {
+  return sbrk(0) == at && sbrk(size) == at;
+}
+
+static u64 corpus_first(void) {
+  u64 size = CORPUS_MAX;
+  while (size > 32ull << 20) {
+    size /= 2;
+  }
+  return size;
+}
+
+static void* corpus_map(u64 size) {
+  sbrk(-(uintptr_t)sbrk(0) & 16383);
+  char* stk            = sbrk(SOLO_STACK);
+  void* volatile arena = malloc(SOLO_ARENA);
+  free(arena);
+  sbrk(-(uintptr_t)sbrk(0) & 16383);
+  void* p = sbrk(0);
+  if (stk == MAP_FAILED || arena == NULL || !corpus_at(p, size)) {
+    err_fail("reservation failed");
+  }
+  stk_end = (Term*)(stk + SOLO_STACK);
+  return p;
+}
+
+#else
+
+#define CORPUS_MAX (W32 ? 0 : 1ull << 43)
+#define corpus_first() ((u64)BEND_CORPUS_MB << 20)
 
 static bool corpus_at(void* at, u64 size) {
   void* p = pool_try(at, size);
@@ -5563,6 +5613,8 @@ static void* corpus_map(u64 size) {
   return p;
 }
 
+#endif
+
 static void corpus_lay(u64* H, u64 size) {
   u64 span = size / 8;
   u64 cap  = span > HEAP_OFF ? (span - HEAP_OFF) / (PAGE_LEN + 10) : 0;
@@ -5586,7 +5638,7 @@ static bool corpus_grow(u64* H, u64 need) {
   LOCK(bank_lock);
   while (ok && need > a32_load(a32_at(H, H_CAP))) {
     u64 more = corpus_size;
-    ok = !io_gpu && !W32 && more < 1ull << 43
+    ok = !io_gpu && more < CORPUS_MAX
       && corpus_at((char*)H + more, more);
     if (ok) {
       corpus_huge((char*)H + more, more);
@@ -5596,10 +5648,6 @@ static bool corpus_grow(u64* H, u64 need) {
   UNLOCK(bank_lock);
   return ok;
 }
-
-#ifndef BEND_CORPUS_MB
-#define BEND_CORPUS_MB (1ull << (W32 ? 10 : 13))
-#endif
 
 #if SOLO
 #define free_map_lay(pages) ((void)0)
@@ -5626,8 +5674,8 @@ static void free_map_lay(u64 pages) {
 static u64* corpus_setup(bool gpu, long threads, u64 bytes) {
   io_gpu     = gpu;
   KEEP_WORDS = gpu ? CHUNK : CAP_WORDS;
-  u64 size   = (!gpu ? (u64)BEND_CORPUS_MB << 20 : bytes != 0 ? bytes
-    : gpu_span()) & ~16383ull;
+  u64 size   = (!gpu ? corpus_first() : bytes != 0 ? bytes : gpu_span())
+    & ~16383ull;
   CORPUS     = gpu ? gpu_map(size) : corpus_map(size);
   u64* H     = CORPUS;
   corpus_lay(H, size);
