@@ -2103,6 +2103,14 @@ function emit_open(k: Name): [Scope, Val[]] {
   return [{ ...sc, seg: seg_new(k, ret, vals), def: k }, vals];
 }
 
+// Whether a fast path can take or give a value of type A: words, or the
+// block of an array of w32 words.
+function fast_takes(A: HTerm | null, lay: Lay): boolean {
+  const adt = ty_adt(A);
+  return !lay.ks.includes("box")
+    || adt?.k === "Array" && lay_arr(lay_el(adt.x[0])).arr === 0;
+}
+
 // A def named by SPIN_FAST spins as its fast path, else as its body.
 function emit_native(sc: Scope, k: Name): string {
   const name = name_id("spin_", k);
@@ -2117,23 +2125,29 @@ function emit_native(sc: Scope, k: Name): string {
     const text = body.join("\n");
     const q = text.length + 1 < SPIN_FAR ? "INLINE"
       : seg.spin && /\bf32_(?:unbox|rewrap)\(/.test(text) ? "FAR" : "DFAR";
-    const sig = `(Env e, THR Term* o${seg.ks.map((kd, i) =>
-      `, ${lay_c(kd)} r${i}` + (arr_q(kd) ? `, u64 q${i}` : "")).join("")})`;
+    const sig = (placed: (kd: Kind) => boolean) =>
+      `(Env e, THR Term* o${seg.ks.map((kd, i) => `, ${lay_c(kd)} r${i}`
+        + (placed(kd) ? `, u64 q${i}` : "")).join("")})`;
     if (!FL.fast.has(k)) {
-      const head = `${q} Term ${name}${sig}`;
+      const head = `${q} Term ${name}${sig(arr_q)}`;
       FL.unit!.segs.push({ ...seg, head, lines: [head + " {", ...body] });
       return;
     }
-    if ([...seg.ks, ...seg.ret.ks].includes("box")) {
+    const { n, live, lays, ret } = fun_of(k);
+    const given = tele_fill(tld_of(k).T, Array(n).fill(DUMMY));
+    if (!live.every(([, , A], i) => fast_takes(A, lays[i]))
+      || !fast_takes(given, ret)) {
       die(`SPIN_FAST(${Bend.name_key(k)}) names a spin over boxes: a fast`
-        + " path takes and gives words only");
+        + " path takes and gives words and arrays of U32 or F32 only");
     }
     const fast = name_id("fast_", k), soft = name_id("body_", k);
-    const args = ["e", "o", ...seg.ks.map((_, i) => `r${i}`)].join(", ");
-    const head = `INLINE Term ${name}${sig}`;
+    const full = sig((kd) => kd === "box");
+    const args = ["e", "o", ...seg.ks.map((kd, i) => kd !== "box" ? `r${i}`
+      : `r${i}, ${arr_q(kd) ? `q${i}` : `blk_loc(MEM, r${i})`}`)].join(", ");
+    const head = `INLINE Term ${name}${sig(arr_q)}`;
     FL.unit!.segs.push({ ...seg, head: ["#if !DEVICE",
-      `static Term ${fast}${sig};`, "#endif", `${q} Term ${soft}${sig};`,
-      head].join("\n"), lines: [`${q} Term ${soft}${sig} {`, ...body, "",
+      `static Term ${fast}${full};`, "#endif", `${q} Term ${soft}${full};`,
+      head].join("\n"), lines: [`${q} Term ${soft}${full} {`, ...body, "",
       head + " {", "#if !DEVICE", `  if (${fast}(${args})) {`, "    return 1;",
       "  }", "#endif", `  return ${soft}(${args});`, "}"] });
   }));

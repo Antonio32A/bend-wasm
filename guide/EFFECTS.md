@@ -102,8 +102,12 @@ SHADERS.md) can take a C fast path from an effect's `.c` file. Name it
 `SPIN_FAST(module:def)`, the def's key with its module path from the entry
 file's folder, and give it the spin's exact parameters: `Env e`, `Term* o`,
 then each word of the def's parameters (`u32` for a `U32`, a record's
-fields in order). It writes the result words to `o` and returns 1, or
-returns 0 to run the Bend body:
+fields in order). An `Array` of `U32` or `F32` is two parameters, its
+`Term` and its block's `u64` place: cell `i` is `*blk_ptr(e.mem, place, i)`,
+of `1 << blk_cls(term)` cells. The fast path owns the array, may write it
+in place and gives the `Term` back in `o`. It writes the result words to
+`o` and returns 1, or returns 0 to run the Bend body, which then sees
+whatever it wrote to the array:
 
 ```c
 static Term SPIN_FAST(f64/arith:add)(Env e, THR Term* o, u32 ah, u32 al,
@@ -119,8 +123,9 @@ which stays the reference. The `.c` file is spliced only while its effect
 def is reachable from `main`. The build fails when the name is no filled
 def, when the def compiles to no live spin, when something also runs it as a
 segment (as a `FID(module:def)` does), or when a parameter or the result
-is not words (an array, a list); the compiler writes the fast path's
-prototype from the spin, so a parameter mismatch is a C error.
+is neither words nor such an array (a list, an array of `Nat`); the
+compiler writes the fast path's prototype from the spin, so a parameter
+mismatch is a C error.
 
 ## The JS side
 
