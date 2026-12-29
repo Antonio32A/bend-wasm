@@ -232,7 +232,7 @@ const OPERATIONS: Record<string, Intr> = Object.setPrototypeOf({
     and: "(o & $2) >>> 0", or: "(o | $2) >>> 0", xor: "(o ^ $2) >>> 0",
     exch: "($2)", cmpx: "o === $2 ? $3 : o", fadd: "Math.fround(o + $2)",
   }).map(([k, js]) => ["array_atomic_" + k.replace("cmpx", "cas"), {
-    C:  ["$0", "a32_" + k + "(blk_ptr(e.mem, blk_loc(e.mem, $0),"
+    C:  ["$0", "a32_" + k + "(blk_ptr(MEM, blk_loc(MEM, $0),"
       + " blk_at($0, $1, 0)), (u32)$2" + (k === "cmpx" ? ", (u32)$3)" : ")")],
     JS: `array_rmw($0, $1, (o) => ${js})`,
   }])),
@@ -1433,7 +1433,7 @@ function node_fill(sc: Scope, k: string, alloc: string,
   exprs: string[], seal = false): string {
   const nd = name_local(sc, k);
   file_push(sc, `u64 ${nd} = ${alloc};`, ...exprs.map((w, j) =>
-    `e.mem[${nd} + ${j}] = ${seal ? `rfc_seal(e, ${w})` : w};`));
+    `MEM[${nd} + ${j}] = ${seal ? `rfc_seal(e, ${w})` : w};`));
   return nd;
 }
 
@@ -1451,11 +1451,11 @@ function node_fields(sc: Scope, t: string, r: string | null, k: Name,
     file_push(sc, `Term ${fb}[${n}];`);
   }
   file_push(sc, `u64 ${sp} = ${taken ? `ctr_take(e, ${t}, ${n}, ${fb})`
-    : r === null ? `term_loc(${t})` : `term_peek(e.mem, ${t})`};`);
+    : r === null ? `term_loc(${t})` : `term_peek(MEM, ${t})`};`);
   const lent = r !== null && fact("ctr", k);
   const ws = emit_hold(sc, node.ks.map((kd, j) => taken ? `${fb}[${j}]`
-    : lent && kd === "box" ? `slot_load(&e.mem[${sp} + ${j}])`
-    : `e.mem[${sp} + ${j}]`), "f", node.ks);
+    : lent && kd === "box" ? `slot_load(&MEM[${sp} + ${j}])`
+    : `MEM[${sp} + ${j}]`), "f", node.ks);
   const spare = { words: n, name: sp, taken };
   if (r === null && tail) {
     sc.spares.push(spare);
@@ -1571,7 +1571,7 @@ function arr_cells(sc: Scope, l: string, at: string, el: Lay,
   box: string): Val {
   return val_new(emit_hold(sc, el.ks.map((k, j) => k === "box"
     ? box.replaceAll("$", `${l} + ${at} + ${j}`)
-    : `blk_read(e.mem, ${lay_arr(el).arr}, ${l}, ${at} + ${j})`), "c",
+    : `blk_read(MEM, ${lay_arr(el).arr}, ${l}, ${at} + ${j})`), "c",
   el.ks), el);
 }
 
@@ -1592,7 +1592,7 @@ function arr_loc(sc: Scope, a: string): string {
   const p = sc.seg.params.indexOf(a);
   return sc.seg.ks.reduce((s, k, i) => sc.seg.native
     && arr_q(k) && (p < 0 || p === i)
-    ? `${a} == h${i} ? q${i} : ${s}` : s, `blk_loc(e.mem, ${a})`);
+    ? `${a} == h${i} ? q${i} : ${s}` : s, `blk_loc(MEM, ${a})`);
 }
 
 function arr_op(sc: Scope, k: string, el: Lay, args: Val[]): Val {
@@ -1610,10 +1610,10 @@ function arr_op(sc: Scope, k: string, el: Lay, args: Val[]): Val {
   const [l, at] = emit_hold(sc, [arr_loc(sc, a), raw
     ? `((u32)${args[1].ws[0]} << ${lgs})`
     : `blk_at(${a}, ${args[1].ws[0]}, ${lgs})`], "at");
-  const old = arr_cells(sc, l, at, el, get ? "blk_keep(e, $)" : "e.mem[$]");
+  const old = arr_cells(sc, l, at, el, get ? "blk_keep(e, $)" : "MEM[$]");
   if (!get) {
     val_own(val_to(sc, args[2], el)).forEach((w, j) => file_push(sc,
-      `blk_write(e.mem, ${arr}, ${l}, ${at} + ${j}, ${w});`));
+      `blk_write(MEM, ${arr}, ${l}, ${at} + ${j}, ${w});`));
     if (k !== "array_swap") {
       val_sink(sc, old);
       return val_new([a], BOX);
@@ -1624,7 +1624,7 @@ function arr_op(sc: Scope, k: string, el: Lay, args: Val[]): Val {
 
 function arr_leaf(sc: Scope, s: string, el: Lay): Val {
   const got = arr_cells(sc, arr_loc(sc, s), "0", el,
-    `blk_shr(${s}) ? blk_keep(e, $) : e.mem[$]`);
+    `blk_shr(${s}) ? blk_keep(e, $) : MEM[$]`);
   file_push(sc, `blk_free(e, ${s});`);
   return got;
 }
@@ -2469,7 +2469,7 @@ function emit_fork(sc: Scope, x: Of<"Let">): void {
       let idx = caps.length;
       calls.forEach((c, j) => {
         const fj = seg_fid(c.k!);
-        file_push(pl, `e.mem[${jn} + ${idx}] = term_tsk(${fj}, ${
+        file_push(pl, `MEM[${jn} + ${idx}] = term_tsk(${fj}, ${
           emit_task(pl, fj, 0, margs[j], jt, idx)});`);
         idx += fun_of(c.k!).ret.ks.length;
       });
@@ -2574,7 +2574,7 @@ function emit_match(sc: Scope, x: Of<"Mat"> | Of<"Efq">,
   ty: HTerm | null, args: Val[], dst: Val | null): void {
   if (x.$ === "Efq") {
     spare_flush(sc);
-    return file_push(sc, "err_post(e.mem, ERR_TAGS);", "return 0;");
+    return file_push(sc, "err_post(MEM, ERR_TAGS);", "return 0;");
   }
   const self = probe("s");
   const { adt, ret, rows, cells } = mat_rows(sc, x, ty, self);
@@ -2821,12 +2821,12 @@ function c_header(segs: Seg[], clos: string[], wasm: boolean):
   `#define STAT_LEN ${FL.img.length}`, `#define WL_RESW ${resw}`,
   `#define BANGS ${FL.bangs.size}`, `#define WL_BANK Term ${ws.join(", ")};`,
   "#define WL_LOAD(A, N) do { "
-    + reg("if ((N) <= #) break; r# = e.mem[(A) + #];") + " } while (0);",
+    + reg("if ((N) <= #) break; r# = MEM[(A) + #];") + " } while (0);",
   `#define WL_LAST(X) switch (war) { ${reg("case #: r# = (X); break;")} }`,
   `#define WL_SAVE(V) ${reg("(V)[#] = r#;", resw)}`,
   `#define WL_TAKE(V) ${reg("r# = (V)[#];", resw)}`,
-  `#define WL_SIG WL_ENV_SIG, DEV Term* sp, u32 seq, u32 rn, Term ${ws.join(
-    ", Term ")}`, `#define WL_ALL WL_ENV_ALL, sp, seq, rn, ${ws.join(", ")}`,
+  `#define WL_SIG WL_ENV_SIG DEV Term* sp, u32 seq, u32 rn, Term ${ws.join(
+    ", Term ")}`, `#define WL_ALL WL_ENV_ALL sp, seq, rn, ${ws.join(", ")}`,
   `#define WL_TABLE ${entries.map((s) => `WL_X(${s.fid})`).join(" ")
     } WL_X(FID_EXIT)`, `#define MAIN_FID ${seg_fid("main")}`,
   `#define BLK_SHR ${Number(fact("type", "Array"))}`);
@@ -3332,19 +3332,23 @@ using namespace metal;
 #define UNLOCK(l)  __atomic_store_n(&(l), 0, __ATOMIC_RELEASE)
 #define WL_FN      FAR PRESERVE(preserve_none) Term
 #define WL_CASE(F) WL_FN WL_##F(WL_SIG) {
-#ifdef __wasm__
-#define WL_ENV_SIG DEV u64* e_mem, DEV u64* e_alc
-#define WL_ENV_ALL e.mem, e.alc
+#if SOLO
+#define WL_ENV_SIG
+#define WL_ENV_ALL
+#define WL_OPEN    { Env e = { SOLO_MEM, ALC[0] }; WL_BANK u32 rn;
+#elif defined(__wasm__)
+#define WL_ENV_SIG DEV u64* e_mem, DEV u64* e_alc,
+#define WL_ENV_ALL e.mem, e.alc,
 #define WL_OPEN    { Env e = { e_mem, e_alc }; WL_BANK u32 rn;
 #else
-#define WL_ENV_SIG Env e
-#define WL_ENV_ALL e
+#define WL_ENV_SIG Env e,
+#define WL_ENV_ALL e,
 #define WL_OPEN    { WL_BANK u32 rn;
 #endif
 #define WL_JMP(F)  __attribute__((musttail)) return WL_##F(WL_ALL)
 #define WL_DYN(F)  __attribute__((musttail)) return wl_tab[F](WL_ALL)
 #endif
-#define WL_SPIN     for (;;) { if (err_spun(e.mem, &wpoll)) { return 0; }
+#define WL_SPIN     for (;;) { if (err_spun(MEM, &wpoll)) { return 0; }
 #define WL_SPUN     } break;
 #define WL_AGAIN(F) continue
 
@@ -3358,25 +3362,25 @@ using namespace metal;
 #define WL_PUSHN(N) sp += (N) * LANE_STEP
 #define WL_FRAME(T) \
   u64 wtl = task_tail(T); \
-  STK(0) = e.mem[wtl]; \
-  STK(1) = (e.mem[wtl + 1] >> 32) & 0xFFFF; \
+  STK(0) = MEM[wtl]; \
+  STK(1) = (MEM[wtl + 1] >> 32) & 0xFFFF; \
   STK(2) = FID_EXIT; \
   WL_PUSHN(3);
 #define WL_ARGS(A, N) \
   for (u32 wi = 0; wi < (N); wi += 1) { \
-    STK(wi) = e.mem[(A) + wi]; \
+    STK(wi) = MEM[(A) + wi]; \
   } \
   WL_PUSHN(N);
 #ifdef __EMSCRIPTEN__
 #define WL_ROOM(N) \
   if (sp + (N) >= stk_end) { \
-    err_post(e.mem, ERR_DEEP); \
+    err_post(MEM, ERR_DEEP); \
     return 0; \
   }
 #else
 #define WL_ROOM(N) \
-  if (DEVICE && sp + (N) * CUBE >= e.mem + STAT_OFF + CUBE) { \
-    err_post(e.mem, ERR_DEEP); \
+  if (DEVICE && sp + (N) * CUBE >= MEM + STAT_OFF + CUBE) { \
+    err_post(MEM, ERR_DEEP); \
     return 0; \
   }
 #endif
@@ -3406,6 +3410,22 @@ typedef struct {
   DEV u64* mem;
   DEV u64* alc;
 } Env;
+
+// An Env's corpus, and its lane's free chains. SOLO has one of each, at
+// addresses known when it links: its corpus stands after the static data, the
+// stacks and the arena, whose last SOLO_SLACK is for malloc's own use.
+#if SOLO
+extern unsigned char __heap_base;
+#define SOLO_STACK (24ull << 20)
+#define SOLO_ARENA (17ull << 20)
+#define SOLO_SLACK (64ull << 10)
+#define SOLO_MEM   ((u64*)(&__heap_base + SOLO_STACK + SOLO_ARENA))
+#define MEM        SOLO_MEM
+#define ENV_ALC(e) ALC[0]
+#else
+#define MEM        e.mem
+#define ENV_ALC(e) (e).alc
+#endif
 
 typedef struct {
   u64 off;
@@ -3766,7 +3786,7 @@ INLINE u64 f32_to_u32(u64 a) {
 
 INLINE u64 nat_chk(Env e, u64 n) {
   if (n > NAT_IMM) {
-    err_post(e.mem, ERR_NATS);
+    err_post(MEM, ERR_NATS);
     return NAT_IMM;
   }
   return n;
@@ -3783,8 +3803,8 @@ INLINE u64 map_msb_u(u64 n, u32 x) {
 
 #if DEVICE
 
-#define f32_show(e, x) (err_post(e.mem, ERR_FIDS), 0)
-#define f32_read(e, s) (err_post(e.mem, ERR_FIDS), 0)
+#define f32_show(e, x) (err_post(MEM, ERR_FIDS), 0)
+#define f32_read(e, s) (err_post(MEM, ERR_FIDS), 0)
 
 #else
 
@@ -3839,7 +3859,7 @@ INLINE void bank_push(DEV u64* H, u32 c, u64 head) {
 // bank. A miss takes COLD, the free map, the bank or fresh memory. Devices
 // bank at dev_cut.
 
-#define ALC_AT(e, i)   (e).alc[(i) * LANE_STEP]
+#define ALC_AT(e, i)   ENV_ALC(e)[(i) * LANE_STEP]
 #define ALC_LEN(e, c)  ALC_AT(e, NCLS_ALL + (c))
 #define ALC_COLD(e, c) ALC_AT(e, 2 * NCLS_ALL + (c))
 #define KEEP(c)        (KEEP_WORDS >> (c) ? KEEP_WORDS >> (c) : 1)
@@ -3961,8 +3981,8 @@ static u64 free_map_take(u64* H, u32 cls, u32* cells) {
 OUTLINE void heap_hand(Env e, u32 cls) {
   bool large = (1ull << cls) >= CAP_WORDS;
   u64 cold = large ? ALC_AT(e, cls) : ALC_COLD(e, cls);
-  if (cold && !free_map_put(e.mem, cls, cold)) {
-    bank_push(e.mem, cls, cold);
+  if (cold && !free_map_put(MEM, cls, cold)) {
+    bank_push(MEM, cls, cold);
   }
   ALC_COLD(e, cls) = large ? 0 : ALC_AT(e, cls);
   ALC_AT(e, cls)   = ALC_LEN(e, cls) = 0;
@@ -3975,7 +3995,7 @@ static bool corpus_grow(u64* H, u64 need);
 #endif
 
 OUTLINE u64 heap_alloc_miss(Env e, u32 cls) {
-  DEV u64* H = e.mem;
+  DEV u64* H = MEM;
   u64  got = 0;
   u32  n   = 0;
   if (!DEVICE) {
@@ -4010,7 +4030,7 @@ OUTLINE u64 heap_alloc_miss(Env e, u32 cls) {
 INLINE u64 heap_alloc(Env e, u32 cls) {
   u64 h = ALC_AT(e, cls);
   if (h) {
-    ALC_AT(e, cls)   = e.mem[h];
+    ALC_AT(e, cls)   = MEM[h];
     ALC_LEN(e, cls) -= 1ull << cls;
     return h;
   }
@@ -4018,15 +4038,15 @@ INLINE u64 heap_alloc(Env e, u32 cls) {
 }
 
 INLINE void heap_free(Env e, u32 cls, u64 loc) {
-  if (err_peek(e.mem)) {
+  if (err_peek(MEM)) {
     return;
   }
 #ifdef BEND_POISON
   for (u64 i = 1; i < 1ull << cls; i += 1) {
-    e.mem[loc + i] = RFC_BIT | TAG_CTR << 56 | LOC_MASK;
+    MEM[loc + i] = RFC_BIT | TAG_CTR << 56 | LOC_MASK;
   }
 #endif
-  e.mem[loc]       = ALC_AT(e, cls);
+  MEM[loc]       = ALC_AT(e, cls);
   ALC_AT(e, cls)   = loc;
   ALC_LEN(e, cls) += 1ull << cls;
   if (!DEVICE && ALC_LEN(e, cls) >= KEEP_WORDS) {
@@ -4083,11 +4103,11 @@ INLINE bool term_live(Term f) {
 
 OUTLINE Term rfc_wrap(Env e, Term t, u32 cnt) {
   if (term_tag(t) == TAG_CLO || term_tag(t) == TAG_TSK) {
-    err_post(e.mem, ERR_RFCS);
+    err_post(MEM, ERR_RFCS);
     return t;
   }
   u64 r = heap_alloc(e, 0);
-  e.mem[r] = (term_loc(t) << 24) | cnt;
+  MEM[r] = (term_loc(t) << 24) | cnt;
   return (t & ~LOC_MASK) | RFC_BIT | r;
 }
 
@@ -4100,13 +4120,13 @@ INLINE Term rfc_seal(Env e, Term t) {
 
 INLINE void rfc_bump(Env e, u64 r, u32 k) {
 #if SOLO
-  u64 c = e.mem[r];
-  e.mem[r] = c + k;
+  u64 c = MEM[r];
+  MEM[r] = c + k;
 #else
-  u32 c = a32_add(a32_at(e.mem, r), k);
+  u32 c = a32_add(a32_at(MEM, r), k);
 #endif
   if ((c & RFC_CNT) >= RFC_CNT - k) {
-    err_post(e.mem, ERR_CNTS);
+    err_post(MEM, ERR_CNTS);
   }
 }
 
@@ -4130,7 +4150,7 @@ INLINE bool rfc_last(DEV u64* H, u64 r) {
 // The node under a wrapper whose last count is gone; frees the wrapper.
 INLINE Term rfc_bare(Env e, Term t) {
   u64 r = term_loc(t);
-  t = (t & ~(RFC_BIT | LOC_MASK)) | (e.mem[r] >> 24);
+  t = (t & ~(RFC_BIT | LOC_MASK)) | (MEM[r] >> 24);
   heap_free(e, 0, r);
   return t;
 }
@@ -4161,11 +4181,11 @@ INLINE u64 term_peek(DEV u64* H, Term t) {
 // Base's Map.bit on the key in place: a char is a presence bit, 32 code bits
 INLINE u64 map_bit(Env e, Term key, u64 pos) {
   for (u64 i = pos / 33; term_aux(key) == CID(SCon); i -= 1) {
-    u64 at = term_peek(e.mem, key), off = pos % 33;
+    u64 at = term_peek(MEM, key), off = pos % 33;
     if (i == 0) {
-      return off == 0 || ((u32)e.mem[at] >> (32 - off) & 1);
+      return off == 0 || ((u32)MEM[at] >> (32 - off) & 1);
     }
-    key = slot_load(&e.mem[at + 1]);
+    key = slot_load(&MEM[at + 1]);
   }
   return 0;
 }
@@ -4189,12 +4209,12 @@ INLINE u32 blk_span(Term t) {
 #ifdef BEND_POISON
 // Fails a node with a hole, or with a live field its boxes leave out.
 INLINE void boxes_check(Env e, Term t, u32 n) {
-  u64 src = term_peek(e.mem, t);
+  u64 src = term_peek(MEM, t);
   for (u32 j = 0; j < n; j += 1) {
-    Term f = w64_load(&e.mem[src + j]);
+    Term f = w64_load(&MEM[src + j]);
     if (f == TERM_HOLE || (j < BOX_BITS && !term_triv(f)
       && !(CID_T[term_aux(t)].boxes >> j & 1))) {
-      err_post(e.mem, ERR_TAGS);
+      err_post(MEM, ERR_TAGS);
     }
   }
 }
@@ -4205,7 +4225,7 @@ INLINE void boxes_check(Env e, Term t, u32 n) {
 // A node is freed before its last live child, its spine swapped last. An end
 // over 255 goes in its trivial last cell.
 FAR void drop_walk(Env e, Term t) {
-  DEV u64* H = e.mem;
+  DEV u64* H = MEM;
   u64  cur = 0;
   Term c0  = 0;
   u32  step = 0;
@@ -4295,7 +4315,7 @@ _Static_assert(BOX_BITS <= ${WIDE}, "a wide node's ar is not its size");
 // so that it drops last. A node of over BOX_BITS fields, or of more than held
 // has room for, goes to drop_walk, which links through the nodes.
 FAR void term_drop(Env e, Term t) {
-  u64* H = e.mem;
+  u64* H = MEM;
   Term held[DROP_HELD];
   u32  top = 1;
   held[0]  = 0;
@@ -4354,14 +4374,14 @@ INLINE void term_sink(Env e, Term t) {
 // exchange; a slot goes from raw to wrapped once and owns one count of its
 // wrapper, which keeps the winner's wrapper alive for a loser to bump.
 INLINE void span_share(Env e, u64 src, Term* out, u32 j) {
-  _Atomic u64* slot = (_Atomic u64*)&e.mem[src + j];
+  _Atomic u64* slot = (_Atomic u64*)&MEM[src + j];
   Term f = slot_load(slot);
   if (!term_rfc(f)) {
     if (!term_live(f)) {
       return;
     }
     if (term_tag(f) != TAG_CTR) {
-      err_post(e.mem, ERR_RFCS);
+      err_post(MEM, ERR_RFCS);
     }
     Term g = rfc_wrap(e, f, 2);
     if (atomic_compare_exchange_strong_explicit(slot, &f, g, REL, ACQ)) {
@@ -4376,17 +4396,17 @@ INLINE void span_share(Env e, u64 src, Term* out, u32 j) {
 
 FAR u64 span_open(Env e, Term t, u32 n, Term* out) {
   u64  r    = term_loc(t);
-  u64  cell = w64_load(&e.mem[r]);
+  u64  cell = w64_load(&MEM[r]);
   u64  src  = cell >> 24;
-  u32* c    = a32_at(e.mem, r);
+  u32* c    = a32_at(MEM, r);
   if ((cell & RFC_CNT) == 1) {
     a32_acq(c);
     heap_free(e, 0, r);
-    COPY(out, e.mem + src, n);
+    COPY(out, MEM + src, n);
     return src;
   }
   for (u32 j = 0; j < n; j += 1) {
-    out[j] = w64_load(&e.mem[src + j]);
+    out[j] = w64_load(&MEM[src + j]);
   }
   for (u64 m = CID_T[term_aux(t)].boxes; m != 0; m &= m - 1) {
     span_share(e, src, out, (u32)__builtin_ctzll(m));
@@ -4394,7 +4414,7 @@ FAR u64 span_open(Env e, Term t, u32 n, Term* out) {
   for (u32 j = BOX_BITS; j < n; j += 1) {
     span_share(e, src, out, j);
   }
-  if (rfc_last(e.mem, r)) {
+  if (rfc_last(MEM, r)) {
     term_drop(e, rfc_bare(e, t));
   }
   return 0;
@@ -4415,7 +4435,7 @@ INLINE u64 ctr_take(Env e, Term t, u32 n, Term* out) {
     return src;
   }
   u64 src = term_loc(t);
-  COPY(out, e.mem + src, n);
+  COPY(out, MEM + src, n);
   return src;
 }
 
@@ -4423,18 +4443,18 @@ INLINE u64 ctr_take(Env e, Term t, u32 n, Term* out) {
 
 // Inlined, M1 Metal runs wrong (#1954).
 FAR u64 span_fade(Env e, Term t, u64 src, u32 n) {
-  DEV u32* c = a32_at(e.mem, term_loc(t));
+  DEV u32* c = a32_at(MEM, term_loc(t));
   if ((a32_load(c) & RFC_CNT) == 1) {
     a32_acq(c);
     heap_free(e, 0, term_loc(t));
     return src;
   }
   for (u32 j = 0; j < n; j += 1) {
-    Term f = e.mem[src + j];
+    Term f = MEM[src + j];
     if (term_rfc(f)) {
       rfc_bump(e, term_loc(f), 1);
     } else if (!term_triv(f)) {
-      err_post(e.mem, ERR_RFCS);
+      err_post(MEM, ERR_RFCS);
     }
   }
   term_drop(e, t);
@@ -4442,8 +4462,8 @@ FAR u64 span_fade(Env e, Term t, u64 src, u32 n) {
 }
 
 INLINE u64 ctr_take(Env e, Term t, u32 n, THR Term* out) {
-  u64 src = term_peek(e.mem, t);
-  COPY(out, e.mem + src, n);
+  u64 src = term_peek(MEM, t);
+  COPY(out, MEM + src, n);
   return term_rfc(t) ? span_fade(e, t, src, n) : src;
 }
 
@@ -4453,9 +4473,9 @@ INLINE Term term_word(Env e, Term w) {
   u32 x = 0;
   Term t = w;
   for (u32 i = 0; i < 32 && term_aux(t) == CID(WCon); i += 1) {
-    u64 l = term_peek(e.mem, t);
-    x |= (u32)(e.mem[l] & 1) << i;
-    t = slot_load(&e.mem[l + 1]);
+    u64 l = term_peek(MEM, t);
+    x |= (u32)(MEM[l] & 1) << i;
+    t = slot_load(&MEM[l + 1]);
   }
   term_sink(e, w);
   return x;
@@ -4469,7 +4489,7 @@ INLINE Term term_word(Env e, Term w) {
 
 #define BLK_ALLOC(n, w) \
   u64 n = heap_alloc(e, w); \
-  if (err_seen(e.mem)) { \
+  if (err_seen(MEM)) { \
     return term_blk(0, 0, n); \
   }
 
@@ -4497,21 +4517,21 @@ INLINE u32 blk_at(Term a, u64 i, u32 lgs) {
 }
 
 INLINE Term blk_keep(Env e, u64 at) {
-  Term w = e.mem[at];
+  Term w = MEM[at];
   Term v = term_keep(e, w, 1);
   if (v != w) {
-    e.mem[at] = v;
+    MEM[at] = v;
   }
   return v;
 }
 
 INLINE void blk_fill(Env e, u64 dst, u64 src, u64 n, bool keep) {
-  COPY(e.mem + dst, e.mem + src, n);
+  COPY(MEM + dst, MEM + src, n);
   for (u64 j = 0, k; keep && j != n; j += k) {
-    Term w = e.mem[dst + j];
-    for (k = 1; j + k != n && e.mem[dst + j + k] == w; k += 1) {}
-    if ((e.mem[dst + j] = term_keep(e, w, k)) != w) {
-      e.mem[src + j] = e.mem[dst + j];
+    Term w = MEM[dst + j];
+    for (k = 1; j + k != n && MEM[dst + j + k] == w; k += 1) {}
+    if ((MEM[dst + j] = term_keep(e, w, k)) != w) {
+      MEM[src + j] = MEM[dst + j];
     }
   }
 }
@@ -4524,12 +4544,12 @@ OUTLINE Term blk_copy(Env e, Term a) {
   bool arr = term_tag(a) == TAG_ARR;
   u32 cls = blk_span(a);
   BLK_ALLOC(dst, cls)
-  blk_fill(e, dst, blk_loc(e.mem, a), 1ull << cls, arr);
+  blk_fill(e, dst, blk_loc(MEM, a), 1ull << cls, arr);
   return term_blk(arr, blk_cls(a), dst);
 }
 
 INLINE Term blk_node(Env e, Term l, Term r) {
-  DEV u64* H = e.mem;
+  DEV u64* H = MEM;
   bool arr = term_tag(l) == TAG_ARR;
   u32 c = blk_cls(l);
   if (c != blk_cls(r) || c + 1 >= NCLS_ALL) {
@@ -4552,7 +4572,7 @@ INLINE Term blk_node(Env e, Term l, Term r) {
 }
 
 INLINE Term blk_half(Env e, Term a, u32 hi) {
-  DEV u64* H = e.mem;
+  DEV u64* H = MEM;
   bool arr = term_tag(a) == TAG_ARR;
   u32 c = blk_cls(a);
   if (c == 0) {
@@ -4575,7 +4595,7 @@ INLINE Term blk_half(Env e, Term a, u32 hi) {
 }
 
 INLINE Term blk_new(Env e, bool arr, u64 d, u32 lgs, u32 n, THR Term* v) {
-  DEV u64* H = e.mem;
+  DEV u64* H = MEM;
   if (d > 31 - lgs) {
     err_post(H, ERR_ARRS);
     d = 0;
@@ -4656,10 +4676,10 @@ INLINE u64 task_node(Env e, u32 fid, Term cont, u32 idx, u32 rem) {
   u32 ar  = fid_arity(fid);
   u64 loc = heap_alloc(e, cls_fit(ar + 2));
   for (u32 i = 0; rem && i < ar; i += 1) {
-    e.mem[loc + i] = TERM_HOLE;
+    MEM[loc + i] = TERM_HOLE;
   }
-  e.mem[loc + ar]     = cont;
-  e.mem[loc + ar + 1] = ((u64)idx << 32) | rem;
+  MEM[loc + ar]     = cont;
+  MEM[loc + ar + 1] = ((u64)idx << 32) | rem;
   return loc;
 }
 
@@ -4790,7 +4810,7 @@ ${segs}
     Term x = r0;
     WL_OPEN
     u64 l = heap_alloc(e, 0);
-    e.mem[l] = x;
+    MEM[l] = x;
     r0 = term_ctr(CID(Emit), l);
     WL_RETN(1);
   }}
@@ -4813,7 +4833,7 @@ ${segs}
     Term rv[WL_RESW];
     WL_SAVE(rv)
     WL_OPEN
-    if (err_seen(e.mem)) {
+    if (err_seen(MEM)) {
       return 0;
     }
     WL_POPN(2);
@@ -4830,12 +4850,12 @@ ${segs}
       WL_TAKE(rv)
       WL_DYN(wf);
     }
-    return task_deliver(e.mem, cont, idx, rv, n);
+    return task_deliver(MEM, cont, idx, rv, n);
   }}
 
 #if DEVICE
   default: {
-    err_post(e.mem, ERR_FIDS);
+    err_post(MEM, ERR_FIDS);
     return 0;
   }
   }
@@ -4850,7 +4870,7 @@ ${unbank}// Monk
 // fork-free one, unless on the host a forking frame follows it).
 INLINE u32 monk_step(Env e, DEV Term* stk, u32 rg, u32 put0, u32 base, u32 stride,
   TG u32* cur) {
-  DEV u64* H   = e.mem;
+  DEV u64* H   = MEM;
   bool     seq = stride == 0;
   DEV u32* get = ring_get(H, rg);
   if (*get == put0) {
@@ -4902,7 +4922,7 @@ INLINE u32 monk_step(Env e, DEV Term* stk, u32 rg, u32 put0, u32 base, u32 strid
 #if DEVICE
 
 INLINE void dev_cut(Env e) {
-  if (err_seen(e.mem)) {
+  if (err_seen(MEM)) {
     return;
   }
   for (u32 c = 0; c < NCLS_ALL; c += 1) {
@@ -4911,12 +4931,12 @@ INLINE void dev_cut(Env e) {
       u64 head = ALC_AT(e, c);
       u64 tail = head;
       for (u32 i = 1; i < KEEP(c); i += 1) {
-        tail = e.mem[tail];
+        tail = MEM[tail];
       }
-      ALC_AT(e, c)    = e.mem[tail];
+      ALC_AT(e, c)    = MEM[tail];
       ALC_LEN(e, c)  -= gen;
-      e.mem[tail]     = 0;
-      bank_push(e.mem, c, head);
+      MEM[tail]     = 0;
+      bank_push(MEM, c, head);
     }
   }
 }
@@ -5066,7 +5086,7 @@ static u64 io_tick(void) {
 // threads, a grow past 1 ms deals its forks over the rows for idle threads.
 static u32 row_grow(Env e, DEV Term* stk, u32 base, u32 stride, u32 want,
   u32 rows) {
-  u64* H = e.mem;
+  u64* H = MEM;
   u32 cur = 0;
   u64 end = rows < pool_size ? io_tick() + 1000000 : ~0ull;
   for (;;) {
@@ -5095,9 +5115,6 @@ static u32 row_grow(Env e, DEV Term* stk, u32 base, u32 stride, u32 want,
 
 // Pool
 // ====
-
-#define SOLO_STACK (24ull << 20)
-#define SOLO_ARENA (17ull << 20)
 
 #ifdef __EMSCRIPTEN__
 static void* pool_try(void* at, u64 bytes) {
@@ -5196,8 +5213,8 @@ static u32 pool_rows(Env e, DEV Term* stk) {
     } else {
       u32 row = r / step * CUBE_T;
       for (u32 rg = row + r % step; rg < row + CUBE_T; rg += step) {
-        u32 put0 = a32_load(ring_put(e.mem, rg));
-        while (*ring_get(e.mem, rg) != put0) {
+        u32 put0 = a32_load(ring_put(MEM, rg));
+        while (*ring_get(MEM, rg) != put0) {
           monk_step(e, stk, rg, put0, rg, 0, NULL);
         }
       }
@@ -5703,13 +5720,13 @@ static u64 corpus_first(void) {
 }
 
 static void* corpus_map(u64 size) {
-  sbrk(-(uintptr_t)sbrk(0) & 16383);
   char* stk            = sbrk(SOLO_STACK);
-  void* volatile arena = malloc(SOLO_ARENA);
+  void* volatile arena = malloc(SOLO_ARENA - SOLO_SLACK);
   free(arena);
-  sbrk(-(uintptr_t)sbrk(0) & 16383);
-  void* p = sbrk(0);
-  if (stk == MAP_FAILED || arena == NULL || !corpus_at(p, size)) {
+  void* p    = SOLO_MEM;
+  char* end  = sbrk(0);
+  if (stk == MAP_FAILED || arena == NULL || end > (char*)p
+    || sbrk((char*)p - end) != end || !corpus_at(p, size)) {
     err_fail("reservation failed");
   }
   stk_end = (Term*)(stk + SOLO_STACK);
@@ -6096,8 +6113,8 @@ OUTLINE void io_errs(Env e, Term s) {
 
 static Term io_node(Env e, u64 cid, Term a, Term b) {
   u64 l = heap_alloc(e, 1);
-  e.mem[l]     = io_seal(e, a, cid);
-  e.mem[l + 1] = io_seal(e, b, cid);
+  MEM[l]     = io_seal(e, a, cid);
+  MEM[l + 1] = io_seal(e, b, cid);
   return term_ctr(cid, l);
 }
 
@@ -6131,9 +6148,9 @@ static Term io_str(Env e, const char* p, u64 n) {
     }
     u64  l = heap_alloc(e, 1);
     Term t = term_ctr(CID(SCon), l);
-    e.mem[l] = c;
+    MEM[l] = c;
     *hole = hole == &s ? t : io_seal(e, t, CID(SCon));
-    hole = &e.mem[l + 1];
+    hole = &MEM[l + 1];
   }
   *hole = term_pak(CID(SNil), 0);
   return s;
@@ -6163,7 +6180,7 @@ static Term io_list(Env e, const char* p, u64 n) {
 
 static Term io_box(Env e, u64 cid, Term v) {
   u64 l = heap_alloc(e, 0);
-  e.mem[l] = io_seal(e, v, cid);
+  MEM[l] = io_seal(e, v, cid);
   return term_ctr(cid, l);
 }
 
@@ -6349,9 +6366,9 @@ static Term f32_read(Env e, Term s) {
 static void io_step(Env e, IoWork* a) {
   for (u32 step = 0; step < 64; step += 1) {
     u64  ap  = task_node(e, FID(Clo~apply), TERM_HOLE, 0, 0);
-    e.mem[ap]     = a->cont;
-    e.mem[ap + 1] = a->item;
-    Term req = corpus_eval(e.mem, term_tsk(FID(Clo~apply), ap));
+    MEM[ap]     = a->cont;
+    MEM[ap + 1] = a->item;
+    Term req = corpus_eval(MEM, term_tsk(FID(Clo~apply), ap));
     u32  c   = term_aux(req);
     if (c == CID(Emit)) {
       term_drop(e, req);
