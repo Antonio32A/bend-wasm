@@ -3851,9 +3851,19 @@ INLINE u32 cls_fit(u32 words) {
 // The free map holds a bit per free cell of each class under NCLS, and its
 // top a bit per map word that may be non-zero. A take claims whole words from
 // the lowest hint up, so recycled cells come back in address order. CPU hosts
-// but SOLO map it; without it, the bank serves.
+// map it, SOLO in its corpus, if that may grow to FREE_MAP_MB: under it, the
+// map would take more room than it saves time. Without it, the bank serves.
 
-#if DEVICE || SOLO
+#define W32 (__SIZEOF_POINTER__ == 4)
+
+#ifndef BEND_CORPUS_MB
+#define BEND_CORPUS_MB (1ull << (W32 ? 10 : 13))
+#endif
+
+#define FREE_MAP_MB  256
+#define FREE_MAP_OWN (SOLO && BEND_CORPUS_MB >= FREE_MAP_MB)
+
+#if DEVICE || SOLO && !FREE_MAP_OWN
 
 #define free_map_put(H, c, chain) false
 #define free_map_take(H, c, n)    0ull
@@ -5086,8 +5096,6 @@ static u32 row_grow(Env e, DEV Term* stk, u32 base, u32 stride, u32 want,
 // Pool
 // ====
 
-#define W32 (sizeof(void*) == 4)
-
 #define SOLO_STACK (24ull << 20)
 #define SOLO_ARENA (17ull << 20)
 
@@ -5675,10 +5683,6 @@ static void cube_run(u64* H, bool gpu) {
 // counts all of a memory against its process: the corpus ends the memory, after
 // the stack and an arena that malloc has to keep to, as a file read takes 16 MiB.
 
-#ifndef BEND_CORPUS_MB
-#define BEND_CORPUS_MB (1ull << (W32 ? 10 : 13))
-#endif
-
 static u64 corpus_size;
 
 #if SOLO
@@ -5745,9 +5749,43 @@ static void* corpus_map(u64 size) {
 
 #endif
 
+#if DEVICE || SOLO && !FREE_MAP_OWN
+#define free_map_lay(pages, at) 0ull
+#else
+
+// Moves the free map to at, sized for pages, unless at is NULL. Gives its
+// words, under FREE_MAP_LAID a page.
+static u64 free_map_lay(u64 pages, u64* at) {
+  u64 words = 0;
+  for (u32 c = 0; c < NCLS; c += 1) {
+    u64 len  = ((pages << PAGE_BITS >> c) + 63) / 64;
+    u64 tops = (len + 63) / 64;
+    if (at != NULL) {
+      u64 was = free_map_len[c];
+      _Atomic u64* map = (_Atomic u64*)at + words;
+      if (was != 0) {
+        memcpy((void*)map, (void*)free_map[c], was * sizeof(u64));
+        memcpy((void*)(map + len), (void*)free_map_top[c],
+          (was + 63) / 64 * sizeof(u64));
+      }
+      free_map[c]     = map;
+      free_map_top[c] = map + len;
+      free_map_len[c] = len;
+    }
+    words += len + tops;
+  }
+  return words;
+}
+
+#endif
+
+#define BANKS_LAID    10
+#define FREE_MAP_LAID (FREE_MAP_OWN ? 5 : 0)
+
 static void corpus_lay(u64* H, u64 size) {
   u64 span = size / 8;
-  u64 cap  = span > HEAP_OFF ? (span - HEAP_OFF) / (PAGE_LEN + 10) : 0;
+  u64 cap  = span > HEAP_OFF
+    ? (span - HEAP_OFF) / (PAGE_LEN + BANKS_LAID + FREE_MAP_LAID) : 0;
   if (cap <= CUBE) {
     err_fail("the GPU span is under the rings, stacks and a page per lane");
   }
@@ -5758,6 +5796,12 @@ static void corpus_lay(u64* H, u64 size) {
     memcpy(H + at, H + b->off, b->wr * sizeof(u64));
     b->off  = at;
     at     += 2 * (cap >> ((c < NCLS ? NCLS : c) - PAGE_BITS));
+  }
+  if (FREE_MAP_OWN) {
+    if (at + free_map_lay(cap, NULL) > span) {
+      err_fail("the free map outgrew the corpus");
+    }
+    free_map_lay(cap, H + at);
   }
   corpus_size = size;
   a32_store_rel(a32_at(H, H_CAP), (u32)cap);
@@ -5779,28 +5823,6 @@ static bool corpus_grow(u64* H, u64 need) {
   return ok;
 }
 
-#if SOLO
-#define free_map_lay(pages) ((void)0)
-#else
-static void free_map_lay(u64 pages) {
-  u64 len[NCLS], words = 0;
-  for (u32 c = 0; c < NCLS; c += 1) {
-    len[c]  = ((pages << PAGE_BITS >> c) + 63) / 64;
-    words  += len[c] + (len[c] + 63) / 64;
-  }
-  _Atomic u64* at = pool_try(NULL, words * sizeof(u64));
-  if ((void*)at == MAP_FAILED) {
-    return;
-  }
-  for (u32 c = 0; c < NCLS; c += 1) {
-    free_map[c]     = at;
-    free_map_top[c] = at + len[c];
-    free_map_len[c] = len[c];
-    at             += len[c] + (len[c] + 63) / 64;
-  }
-}
-#endif
-
 static u64* corpus_setup(bool gpu, long threads, u64 bytes) {
   io_gpu     = gpu;
   KEEP_WORDS = gpu ? CHUNK : CAP_WORDS;
@@ -5813,8 +5835,10 @@ static u64* corpus_setup(bool gpu, long threads, u64 bytes) {
   a32_store(a32_at(H, H_BUMP), 1);
   if (gpu) {
     gpu_load(size);
-  } else {
-    free_map_lay(W32 ? a32_load(a32_at(H, H_CAP)) : ~0u);
+  } else if (!SOLO) {
+    u64   pages = W32 ? a32_load(a32_at(H, H_CAP)) : ~0u;
+    void* at    = pool_try(NULL, free_map_lay(pages, NULL) * sizeof(u64));
+    free_map_lay(pages, at == MAP_FAILED ? NULL : at);
   }
 #if SOLO
   pool_size = 1;
