@@ -93,7 +93,8 @@ type Fun = { n: number; h: HTerm | null; live: Dom[]; lays: Lay[]; ret: Lay };
 // CLO_APPLY and IO~emit are runtime segments (~ keeps files from declaring
 // them). FOLD_FUEL caps what unfolds add to a segment; a SPIN_FAR-char spin
 // is a device call (DFAR), and a host call too if it loops on F32 math (SLP
-// misjudges it); a node past WIDE pads to its size class.
+// misjudges it); a node past WIDE pads to its size class. A Cid's boxes tell
+// which of a node's first BOX_BITS fields may hold a node.
 
 const CLO_APPLY = "Clo~apply";
 
@@ -117,6 +118,8 @@ const WORDS: Record<string, Lay> = Object.setPrototypeOf(
   { U32: W32, F32: W32, Nat: W64 }, null);
 
 const WIDE = 247;
+
+const BOX_BITS = 64;
 
 const WASM_REGS = 6;
 
@@ -2767,17 +2770,22 @@ function c_header(segs: Seg[], clos: string[], wasm: boolean):
   const arg = val_new([""], W64);
   const entries = [...segs, seg_new("IO~emit", BOX, [arg]),
     seg_new(CLO_APPLY, BOX, [arg, arg])];
-  const cids = new Map<Name, number[]>();
-  const cid = (k: Name, n: number, d = 0) =>
-    cids.set(k, [n > WIDE ? 240 + Math.log2(n) : n, d]);
+  const cids = new Map<Name, [number, number, string]>();
+  const cid = (k: Name, ks: Kind[], d = 0) => {
+    const n = ks.length;
+    const bits = ks.slice(0, BOX_BITS).map((kd) => Number(kd === "box"));
+    cids.set(k, [n > WIDE ? 240 + Math.log2(n) : n, d,
+      `${BigInt("0b0" + bits.reverse().join(""))}ull`]);
+  };
   for (const k of FL.srcs.keys()) {
     for (const c of (tld_of(k) as Bend.ADT).c ?? []) {
-      const lay = lay_node(c.k), n = lay.ks.length;
+      const lay = lay_node(c.k);
       const at = lay_holds(tele_unbind(c.T).ret, lay, k).ks.lastIndexOf("box");
-      cid(c.k, n, at < 0 ? 0 : n - 1 - at);
+      cid(c.k, lay.ks, at < 0 ? 0 : lay.ks.length - 1 - at);
     }
   }
-  done_defs(def_foreign).forEach(([k]) => cid(k, fun_of(k).lays.length));
+  done_defs(def_foreign).forEach(([k]) =>
+    cid(k, fun_of(k).lays.flatMap((lay) => lay.ks)));
   const forky = graph_close(new Set(segs.filter((s) => s.fork)
     .map((s) => s.fid)), [...segs.flatMap((s) => [...s.refs].map((r) =>
     [r, s.fid])), ...clos.map((c) => [c, seg_fid(CLO_APPLY)])]);
@@ -2808,8 +2816,8 @@ function c_header(segs: Seg[], clos: string[], wasm: boolean):
     s.frame === null ? 0 : s.params.length - s.frame.at.length,
     FL.bangs.has(s.def), !forky.has(s.fid)].map(Number).join(", ")} }`)
     .join(", ")} };`,
-  `CONSTV Cid CID_T[] = { ${[...cids].map(([k, [n, d]]) => `{ ${[n,
-    fact("ctr", k), d].map(Number).join(", ")} }`).join(", ")} };`,
+  `CONSTV Cid CID_T[] = { ${[...cids].map(([k, [n, d, boxes]]) => `{ ${[n,
+    Number(fact("ctr", k)), d, boxes].join(", ")} }`).join(", ")} };`,
   `#define STAT_LEN ${FL.img.length}`, `#define WL_RESW ${resw}`,
   `#define BANGS ${FL.bangs.size}`, `#define WL_BANK Term ${ws.join(", ")};`,
   "#define WL_LOAD(A, N) do { "
@@ -3537,7 +3545,9 @@ static const char* CLI_HELP =
 // ======
 
 typedef struct { u8 ar, resw, bangs, nofk; } Fid;
-typedef struct { u8 ar, hot; u16 spine; } Cid;
+typedef struct { u8 ar, hot; u16 spine; u64 boxes; } Cid;
+
+#define BOX_BITS ${BOX_BITS}
 
 ${tabs}
 
@@ -4055,6 +4065,12 @@ INLINE bool term_triv(Term t) {
   return term_tag(t) <= TAG_PAK || t == TERM_HOLE || term_loc(t) < HEAP_OFF;
 }
 
+// Whether a constructor's field holds a node: it never is TERM_HOLE, which
+// only a task's words are.
+INLINE bool term_live(Term f) {
+  return term_tag(f) > TAG_PAK && term_loc(f) >= HEAP_OFF;
+}
+
 OUTLINE Term rfc_wrap(Env e, Term t, u32 cnt) {
   if (term_tag(t) == TAG_CLO || term_tag(t) == TAG_TSK) {
     err_post(e.mem, ERR_RFCS);
@@ -4073,10 +4089,40 @@ INLINE Term rfc_seal(Env e, Term t) {
 }
 
 INLINE void rfc_bump(Env e, u64 r, u32 k) {
+#if SOLO
+  u64 c = e.mem[r];
+  e.mem[r] = c + k;
+#else
   u32 c = a32_add(a32_at(e.mem, r), k);
+#endif
   if ((c & RFC_CNT) >= RFC_CNT - k) {
     err_post(e.mem, ERR_CNTS);
   }
+}
+
+// Gives back one count, and tells whether it was the last. One thread counts
+// in whole words: a 32-bit store stalls the 64-bit load that reads it next.
+INLINE bool rfc_last(DEV u64* H, u64 r) {
+#if SOLO
+  u64 cell = H[r];
+  H[r] = cell - 1;
+  return (cell & RFC_CNT) == 1;
+#else
+  DEV u32* c = a32_at(H, r);
+  if ((a32_sub_rel(c, 1) & RFC_CNT) != 1) {
+    return false;
+  }
+  a32_acq(c);
+  return true;
+#endif
+}
+
+// The node under a wrapper whose last count is gone; frees the wrapper.
+INLINE Term rfc_bare(Env e, Term t) {
+  u64 r = term_loc(t);
+  t = (t & ~(RFC_BIT | LOC_MASK)) | (e.mem[r] >> 24);
+  heap_free(e, 0, r);
+  return t;
 }
 
 INLINE Term term_keep(Env e, Term t, u32 k) {
@@ -4130,24 +4176,32 @@ INLINE u32 blk_span(Term t) {
   return blk_wcls(term_tag(t) == TAG_ARR, blk_cls(t));
 }
 
+#ifdef BEND_POISON
+// Fails a node with a hole, or with a live field its boxes leave out.
+INLINE void boxes_check(Env e, Term t, u32 n) {
+  u64 src = term_peek(e.mem, t);
+  for (u32 j = 0; j < n; j += 1) {
+    Term f = w64_load(&e.mem[src + j]);
+    if (f == TERM_HOLE || (j < BOX_BITS && !term_triv(f)
+      && !(CID_T[term_aux(t)].boxes >> j & 1))) {
+      err_post(e.mem, ERR_TAGS);
+    }
+  }
+}
+#else
+#define boxes_check(e, t, n) ((void)0)
+#endif
+
 // A node is freed before its last live child, its spine swapped last. An end
 // over 255 goes in its trivial last cell.
-FAR void term_drop(Env e, Term t) {
+FAR void drop_walk(Env e, Term t) {
   DEV u64* H = e.mem;
   u64  cur = 0;
   Term c0  = 0;
   u32  step = 0;
   for (;;) {
     if (!term_triv(t) && term_rfc(t)) {
-      u64      r = term_loc(t);
-      DEV u32* p = a32_at(H, r);
-      if ((a32_sub_rel(p, 1) & RFC_CNT) != 1) {
-        t = 0;
-      } else {
-        a32_acq(p);
-        t = (t & ~(RFC_BIT | LOC_MASK)) | (H[r] >> 24);
-        heap_free(e, 0, r);
-      }
+      t = rfc_last(H, term_loc(t)) ? rfc_bare(e, t) : 0;
     }
     if (!term_triv(t)) {
       u64 tag = term_tag(t);
@@ -4218,6 +4272,63 @@ FAR void term_drop(Env e, Term t) {
   }
 }
 
+#if DEVICE
+#define term_drop drop_walk
+#else
+
+#define DROP_HELD 64
+
+_Static_assert(BOX_BITS <= 8 * sizeof(CID_T[0].boxes), "a bit per field");
+_Static_assert(BOX_BITS <= ${WIDE}, "a wide node's ar is not its size");
+
+// Reads a node once, frees it and holds its live children, the spine first
+// so that it drops last. A node of over BOX_BITS fields, or of more than held
+// has room for, goes to drop_walk, which links through the nodes.
+FAR void term_drop(Env e, Term t) {
+  u64* H = e.mem;
+  Term held[DROP_HELD];
+  u32  top = 1;
+  held[0]  = 0;
+  if (term_triv(t)) {
+    return;
+  }
+  while (t != 0) {
+    Term next = 0;
+    if (term_rfc(t)) {
+      if (!rfc_last(H, term_loc(t))) {
+        t = held[--top];
+        continue;
+      }
+      t = rfc_bare(e, t);
+    }
+    u32 aux = term_aux(t);
+    u32 n   = term_tag(t) == TAG_CTR ? CID_T[aux].ar : DROP_HELD;
+    if (n > BOX_BITS || top + n > DROP_HELD) {
+      drop_walk(e, t);
+    } else {
+      boxes_check(e, t, n);
+      u64 loc = term_loc(t), m = CID_T[aux].boxes;
+      u32 end = n - 1 - CID_T[aux].spine;
+      if (m >> end & 1) {
+        next = term_live(H[loc + end]) ? H[loc + end] : 0;
+        m   ^= 1ull << end;
+      }
+      for (; m != 0; m &= m - 1) {
+        Term f = H[loc + (u32)__builtin_ctzll(m)];
+        if (term_live(f)) {
+          held[top] = next;
+          top += next != 0;
+          next = f;
+        }
+      }
+      heap_free(e, cls_fit(n), loc);
+    }
+    t = next != 0 ? next : held[--top];
+  }
+}
+
+#endif
+
 INLINE void term_sink(Env e, Term t) {
   if (!term_triv(t)) {
     term_drop(e, t);
@@ -4232,6 +4343,27 @@ INLINE void term_sink(Env e, Term t) {
 // owners that have left. Others hold a count on the node, so it outlives the
 // exchange; a slot goes from raw to wrapped once and owns one count of its
 // wrapper, which keeps the winner's wrapper alive for a loser to bump.
+INLINE void span_share(Env e, u64 src, Term* out, u32 j) {
+  _Atomic u64* slot = (_Atomic u64*)&e.mem[src + j];
+  Term f = slot_load(slot);
+  if (!term_rfc(f)) {
+    if (!term_live(f)) {
+      return;
+    }
+    if (term_tag(f) != TAG_CTR) {
+      err_post(e.mem, ERR_RFCS);
+    }
+    Term g = rfc_wrap(e, f, 2);
+    if (atomic_compare_exchange_strong_explicit(slot, &f, g, REL, ACQ)) {
+      out[j] = g;
+      return;
+    }
+    heap_free(e, 0, term_loc(g));
+  }
+  rfc_bump(e, term_loc(f), 1);
+  out[j] = f;
+}
+
 FAR u64 span_open(Env e, Term t, u32 n, Term* out) {
   u64  r    = term_loc(t);
   u64  cell = w64_load(&e.mem[r]);
@@ -4244,35 +4376,33 @@ FAR u64 span_open(Env e, Term t, u32 n, Term* out) {
     return src;
   }
   for (u32 j = 0; j < n; j += 1) {
-    _Atomic u64* slot = (_Atomic u64*)&e.mem[src + j];
-    Term f = slot_load(slot);
-    if (!term_rfc(f) && !term_triv(f)) {
-      if (term_tag(f) != TAG_CTR) {
-        err_post(e.mem, ERR_RFCS);
-      }
-      Term g = rfc_wrap(e, f, 2);
-      if (atomic_compare_exchange_strong_explicit(slot, &f, g, REL, ACQ)) {
-        out[j] = g;
-        continue;
-      }
-      heap_free(e, 0, term_loc(g));
-    }
-    if (term_rfc(f)) {
-      rfc_bump(e, term_loc(f), 1);
-    }
-    out[j] = f;
+    out[j] = w64_load(&e.mem[src + j]);
   }
-  if ((a32_sub_rel(c, 1) & RFC_CNT) == 1) {
-    a32_acq(c);
-    heap_free(e, 0, r);
-    term_drop(e, (t & ~(RFC_BIT | LOC_MASK)) | src);
+  for (u64 m = CID_T[term_aux(t)].boxes; m != 0; m &= m - 1) {
+    span_share(e, src, out, (u32)__builtin_ctzll(m));
+  }
+  for (u32 j = BOX_BITS; j < n; j += 1) {
+    span_share(e, src, out, j);
+  }
+  if (rfc_last(e.mem, r)) {
+    term_drop(e, rfc_bare(e, t));
   }
   return 0;
 }
 
+#define TAKE_HELD 32
+
+// Only got has an address, so an unshared node's fields stay in registers.
 INLINE u64 ctr_take(Env e, Term t, u32 n, Term* out) {
-  if (term_rfc(t)) {
+  boxes_check(e, t, n);
+  if (term_rfc(t) && n > TAKE_HELD) {
     return span_open(e, t, n, out);
+  }
+  if (term_rfc(t)) {
+    Term got[TAKE_HELD];
+    u64  src = span_open(e, t, n, got);
+    COPY(out, got, n);
+    return src;
   }
   u64 src = term_loc(t);
   COPY(out, e.mem + src, n);
